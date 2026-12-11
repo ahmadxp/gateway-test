@@ -28081,7 +28081,9 @@ var require_gobiz = __commonJS({
       constructor({ getSession, saveSession }) {
         this.getSession = getSession;
         this.saveSession = saveSession;
-        this.authBase = (process.env.GOBIZ_AUTH_BASE || "https://api.gobiz.co.id").replace(/\/$/, "");
+        this.authBases = process.env.GOBIZ_AUTH_BASE ? [process.env.GOBIZ_AUTH_BASE.replace(/\/$/, "")] : ["https://portal.gofoodmerchant.co.id", "https://api.gobiz.co.id"];
+        this.authBase = this.authBases[0];
+        this.appVersion = process.env.GOBIZ_APP_VERSION || "platform-v3.125.0-e1923971";
         this.apiBase = (process.env.GOBIZ_API_BASE || "https://api.gobiz.co.id").replace(/\/$/, "");
         this.analyticsBase = (process.env.GOJEK_ANALYTICS_BASE || "https://api.gojekapi.com").replace(/\/$/, "");
         this.clientId = process.env.GOBIZ_CLIENT_ID || "go-biz-web-new";
@@ -28100,9 +28102,13 @@ var require_gobiz = __commonJS({
           referer: "https://portal.gofoodmerchant.co.id/",
           "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           "x-appid": "go-biz-web-dashboard",
+          "x-appversion": this.appVersion,
           "x-deviceos": "Web",
+          "x-phonemake": "Web",
+          "x-phonemodel": "Web",
           "x-platform": "Web",
           "x-uniqueid": this.deviceId,
+          "x-user-locale": "id",
           "x-user-type": "merchant",
           ...extra
         };
@@ -28120,8 +28126,8 @@ var require_gobiz = __commonJS({
         } catch {
           body = { raw: text.slice(0, 500) };
         }
-        if (!response.ok) {
-          const message = body?.message || body?.error?.message || body?.errors?.[0]?.message || `GoBiz menjawab HTTP ${response.status}`;
+        if (!response.ok || body?.success === false) {
+          const message = body?.message || body?.error?.message || body?.errors?.[0]?.message || body?.errors?.[0]?.message_title || `GoBiz menjawab HTTP ${response.status}`;
           const error = new Error(message);
           error.status = response.status;
           error.body = body;
@@ -28136,24 +28142,41 @@ var require_gobiz = __commonJS({
         if (!/^8\d{7,13}$/.test(digits)) throw new Error("Nomor HP Indonesia tidak valid. Contoh: 081234567890.");
         return digits;
       }
+      // GoID auth call with fallback across known auth hosts. The portal sends
+      // a bare "Authorization: Bearer" header on unauthenticated calls.
+      async authRequest(pathname, payload) {
+        let lastError = null;
+        for (const base of this.authBases) {
+          try {
+            const body = await this.request(`${base}${pathname}`, {
+              method: "POST",
+              headers: { authorization: "Bearer" },
+              body: JSON.stringify(payload)
+            });
+            this.authBase = base;
+            return body;
+          } catch (error) {
+            lastError = error;
+          }
+        }
+        throw lastError;
+      }
       async requestOtp(phoneInput) {
         const phone = _GoBizClient.normalizePhone(phoneInput);
-        const body = await this.request(`${this.authBase}/goid/login/request`, {
-          method: "POST",
-          body: JSON.stringify({ client_id: this.clientId, phone_number: phone, country_code: "62" })
+        const body = await this.authRequest("/goid/login/request", {
+          client_id: this.clientId,
+          phone_number: phone,
+          country_code: "62"
         });
         const data = body?.data || body;
         if (!data?.otp_token) throw new Error("GoBiz tidak mengembalikan otp_token. Coba lagi beberapa saat.");
         return { phone, otpToken: data.otp_token, expiresIn: data.expires_in || 720 };
       }
       async verifyOtp({ phone, otp, otpToken }) {
-        const body = await this.request(`${this.authBase}/goid/token`, {
-          method: "POST",
-          body: JSON.stringify({
-            client_id: this.clientId,
-            grant_type: "otp",
-            data: { otp: String(otp).trim(), otp_token: otpToken }
-          })
+        const body = await this.authRequest("/goid/token", {
+          client_id: this.clientId,
+          grant_type: "otp",
+          data: { otp: String(otp).trim(), otp_token: otpToken }
         });
         const session = this.sessionFromTokenResponse(body, phone);
         const profile = await this.fetchProfile(session.accessToken);
@@ -28190,17 +28213,10 @@ var require_gobiz = __commonJS({
         if (!session?.refreshToken) throw new Error("Sesi GoBiz kedaluwarsa. Login OTP ulang dari dashboard.");
         if (this.refreshPromise) return this.refreshPromise;
         this.refreshPromise = (async () => {
-          const body = await this.request(`${this.authBase}/goid/token`, {
-            method: "POST",
-            body: JSON.stringify({
-              client_id: this.clientId,
-              grant_type: "refresh_token",
-              data: {
-                refresh_token: session.refreshToken,
-                phone_number: session.phone,
-                country_code: "62"
-              }
-            })
+          const body = await this.authRequest("/goid/token", {
+            client_id: this.clientId,
+            grant_type: "refresh_token",
+            refresh_token: session.refreshToken
           });
           const next = this.sessionFromTokenResponse(body, session.phone, session);
           this.saveSession(next);
