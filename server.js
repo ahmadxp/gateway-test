@@ -28078,16 +28078,16 @@ var require_gobiz = __commonJS({
     "use strict";
     var crypto = require("crypto");
     var GoBizClient2 = class _GoBizClient {
-      constructor({ getSession, saveSession }) {
+      constructor({ getSession, saveSession, deviceId }) {
         this.getSession = getSession;
         this.saveSession = saveSession;
         this.authBases = process.env.GOBIZ_AUTH_BASE ? [process.env.GOBIZ_AUTH_BASE.replace(/\/$/, "")] : ["https://portal.gofoodmerchant.co.id", "https://api.gobiz.co.id"];
         this.authBase = this.authBases[0];
-        this.appVersion = process.env.GOBIZ_APP_VERSION || "platform-v3.125.0-e1923971";
+        this.appVersion = process.env.GOBIZ_APP_VERSION || "platform-v3.133.0-d6701fe1";
         this.apiBase = (process.env.GOBIZ_API_BASE || "https://api.gobiz.co.id").replace(/\/$/, "");
         this.analyticsBase = (process.env.GOJEK_ANALYTICS_BASE || "https://api.gojekapi.com").replace(/\/$/, "");
         this.clientId = process.env.GOBIZ_CLIENT_ID || "go-biz-web-new";
-        this.deviceId = process.env.GOBIZ_DEVICE_ID || crypto.randomUUID();
+        this.deviceId = process.env.GOBIZ_DEVICE_ID || deviceId || crypto.randomUUID();
         this.refreshPromise = null;
       }
       headers(extra = {}) {
@@ -28100,7 +28100,7 @@ var require_gobiz = __commonJS({
           "gojek-timezone": "Asia/Jakarta",
           origin: "https://portal.gofoodmerchant.co.id",
           referer: "https://portal.gofoodmerchant.co.id/",
-          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36",
           "x-appid": "go-biz-web-dashboard",
           "x-appversion": this.appVersion,
           "x-deviceos": "Web",
@@ -28555,7 +28555,14 @@ var DATA_DIR = chooseDataDir();
 console.log(`Data dir: ${DATA_DIR}`);
 var store = new Store(DATA_DIR);
 var masterKey = loadMasterKey(DATA_DIR);
+if (!store.db.deviceId) {
+  const crypto = require("crypto");
+  store.update((db) => {
+    db.deviceId = crypto.randomUUID();
+  });
+}
 var gobiz = new GoBizClient({
+  deviceId: store.db.deviceId,
   getSession: () => {
     try {
       return decryptJson(masterKey, store.db.gobizSessionEncrypted);
@@ -28723,7 +28730,8 @@ function expireIfNeeded(invoice) {
 var checkingPromise = null;
 async function checkInvoicePayment(invoice, { force = false } = {}) {
   expireIfNeeded(invoice);
-  if (invoice.status !== "PENDING") return invoice;
+  const recentlyExpired = invoice.status === "EXPIRED" && Date.now() - Date.parse(invoice.expiresAt) < 24 * 60 * 60 * 1e3;
+  if (invoice.status !== "PENDING" && !recentlyExpired) return invoice;
   const last = invoice.lastCheckedAt ? Date.parse(invoice.lastCheckedAt) : 0;
   if (!force && Date.now() - last < 8e3) return invoice;
   if (checkingPromise) return checkingPromise;
@@ -28737,12 +28745,12 @@ async function checkInvoicePayment(invoice, { force = false } = {}) {
     const transactions = await gobiz.transactions({ startTime: start, endTime: end, size: 50 });
     const claimed = new Set(store.db.invoices.map((i) => i.gobizTransactionId).filter(Boolean));
     const match = transactions.find(
-      (tx) => tx.amount === invoice.totalAmount && ["SETTLEMENT", "CAPTURE"].includes(String(tx.status).toUpperCase()) && !claimed.has(tx.id) && (!tx.time || Date.parse(tx.time) >= Date.parse(invoice.createdAt) - 2 * 60 * 1e3)
+      (tx) => tx.amount === invoice.totalAmount && ["SETTLEMENT", "CAPTURE"].includes(String(tx.status).toUpperCase()) && !claimed.has(tx.id) && (!tx.time || Date.parse(tx.time) >= Date.parse(invoice.createdAt) - 2 * 60 * 1e3 && Date.parse(tx.time) <= Date.parse(invoice.expiresAt) + 10 * 60 * 1e3)
     );
     if (match) {
       store.update((db) => {
         const target = db.invoices.find((i) => i.id === invoice.id);
-        if (target && target.status === "PENDING") {
+        if (target && ["PENDING", "EXPIRED"].includes(target.status)) {
           target.status = "PAID";
           target.paidAt = match.time || nowIso();
           target.gobizTransactionId = match.id;
